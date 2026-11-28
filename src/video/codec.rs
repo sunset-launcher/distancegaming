@@ -45,17 +45,16 @@ impl VideoEncoder {
             .bitrate(BitRate::from_bps(bps))
             .max_frame_rate(FrameRate::from_hz(fps.max(15) as f32))
             .rate_control_mode(RateControlMode::Bitrate)
-            .skip_frames(true)
+            .skip_frames(false)
             .num_threads(threads)
-            .max_slice_len(32_000)
             .usage_type(UsageType::CameraVideoRealTime)
             .sps_pps_strategy(SpsPpsStrategy::ConstantId)
             .complexity(Complexity::Low)
             .background_detection(false)
             .scene_change_detect(false)
             .adaptive_quantization(false)
-            .qp(QpRange::new(22, 42))
-            .intra_frame_period(IntraFramePeriod::from_num_frames((fps as u32) * 5))
+            .qp(QpRange::new(26, 46))
+            .intra_frame_period(IntraFramePeriod::from_num_frames((fps as u32) * 2))
             .debug(false);
 
         Encoder::with_api_config(OpenH264API::from_source(), config)
@@ -125,6 +124,42 @@ impl VideoEncoder {
     }
 }
 
+/// Splits an Annex-B bitstream cleanly on both 4-byte (`00 00 00 01`) and 3-byte (`00 00 01`)
+/// start codes without leaving stray `0x00` bytes on the preceding NAL unit.
+fn split_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
+    let mut starts = Vec::with_capacity(4);
+    let mut i = 0;
+    while i + 3 <= data.len() {
+        if i + 4 <= data.len()
+            && data[i] == 0
+            && data[i + 1] == 0
+            && data[i + 2] == 0
+            && data[i + 3] == 1
+        {
+            starts.push(i);
+            i += 4;
+        } else if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            starts.push(i);
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    let mut out = Vec::with_capacity(starts.len());
+    for idx in 0..starts.len() {
+        let s = starts[idx];
+        let e = if idx + 1 < starts.len() {
+            starts[idx + 1]
+        } else {
+            data.len()
+        };
+        if e > s {
+            out.push(&data[s..e]);
+        }
+    }
+    out
+}
+
 pub struct VideoDecoder {
     decoder: Decoder,
     rgba_scratch: Vec<u8>,
@@ -148,16 +183,33 @@ impl VideoDecoder {
             return Ok(None);
         }
 
-        if let Ok(Some(yuv)) = self.decoder.decode(annex_b) {
-            return Ok(Self::yuv_to_color_image(&yuv, &mut self.rgba_scratch));
+        let nals = split_annex_b_nals(annex_b);
+        if nals.len() <= 1 {
+            let yuv_opt = self
+                .decoder
+                .decode(annex_b)
+                .map_err(|e| anyhow::anyhow!("OpenH264 decode failed: {e}"))?;
+            return Ok(yuv_opt.and_then(|y| Self::yuv_to_color_image(&y, &mut self.rgba_scratch)));
         }
 
         let mut last_img = None;
-        for nal in openh264::nal_units(annex_b) {
-            if let Ok(Some(yuv)) = self.decoder.decode(nal) {
-                if let Some(img) = Self::yuv_to_color_image(&yuv, &mut self.rgba_scratch) {
-                    last_img = Some(img);
+        let mut last_err = None;
+        for nal in nals {
+            match self.decoder.decode(nal) {
+                Ok(Some(yuv)) => {
+                    if let Some(img) = Self::yuv_to_color_image(&yuv, &mut self.rgba_scratch) {
+                        last_img = Some(img);
+                    }
                 }
+                Ok(None) => {}
+                Err(e) => {
+                    last_err = Some(anyhow::anyhow!("OpenH264 NAL decode failed: {e}"));
+                }
+            }
+        }
+        if last_img.is_none() {
+            if let Some(err) = last_err {
+                return Err(err);
             }
         }
         Ok(last_img)
@@ -223,10 +275,31 @@ mod tests {
     }
 
     #[test]
-    fn h264_1080p_30_frames_no_skips_and_fast() {
+    fn h264_1080p_high_entropy_large_idr_decodes_100pct() {
         let w = 1920usize;
         let h = 1080usize;
-        let mut bgra = vec![64u8; w * h * 4];
+        let mut bgra = vec![0u8; w * h * 4];
+        // Build high-entropy desktop-like texture so IDR is >50 KB
+        let mut rng: u32 = 0x1234_5678;
+        for y in 0..h {
+            for x in 0..w {
+                let p = (y * w + x) * 4;
+                if (x & 15) == 0 || (y & 15) == 0 {
+                    bgra[p] = 230;
+                    bgra[p + 1] = 230;
+                    bgra[p + 2] = 230;
+                } else {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 17;
+                    rng ^= rng << 5;
+                    bgra[p] = ((rng >> 0) & 0x7f) as u8;
+                    bgra[p + 1] = ((rng >> 8) & 0x7f) as u8;
+                    bgra[p + 2] = ((rng >> 16) & 0x7f) as u8;
+                }
+                bgra[p + 3] = 255;
+            }
+        }
+
         let mut conv = BgraToI420Converter::new();
         let mut enc = VideoEncoder::new(10_000, 60).unwrap();
         let mut dec = VideoDecoder::new().unwrap();
@@ -236,9 +309,9 @@ mod tests {
         let mut dec_ns = 0u128;
         let mut encoded_ok = 0usize;
         let mut decoded_ok = 0usize;
+        let mut idr_bytes = 0usize;
 
         for f in 0..30usize {
-            // Animate a moving 160x160 bright block across the 1080p frame
             let bx = (f * 40) % (w - 160);
             let by = (f * 24) % (h - 160);
             for yy in by..by + 160 {
@@ -258,8 +331,11 @@ mod tests {
             yuv_ns += t0.elapsed().as_nanos();
 
             let t1 = Instant::now();
-            let (bs, _) = enc.encode_i420(y, u, v, dw, dh, f == 0).unwrap();
+            let (bs, is_idr) = enc.encode_i420(y, u, v, dw, dh, f == 0).unwrap();
             enc_ns += t1.elapsed().as_nanos();
+            if is_idr && idr_bytes == 0 {
+                idr_bytes = bs.len();
+            }
 
             if !bs.is_empty() {
                 encoded_ok += 1;
@@ -277,8 +353,9 @@ mod tests {
         let dec_ms = (dec_ns as f64 / 30.0) / 1e6;
         let effective_fps = 1000.0 / (yuv_ms + enc_ms).max(0.01);
         println!(
-            "1080p benchmark: encoded={encoded_ok}/30, decoded={decoded_ok}/30, yuv_ms={yuv_ms:.2}, enc_ms={enc_ms:.2}, dec_ms={dec_ms:.2}, effective_fps={effective_fps:.1}"
+            "1080p high-entropy benchmark: idr_bytes={idr_bytes}, encoded={encoded_ok}/30, decoded={decoded_ok}/30, yuv_ms={yuv_ms:.2}, enc_ms={enc_ms:.2}, dec_ms={dec_ms:.2}, effective_fps={effective_fps:.1}"
         );
+        assert!(idr_bytes > 40_000, "IDR should be large (>40KB), got {idr_bytes}");
         assert_eq!(encoded_ok, 30, "encoder skipped frames!");
         assert_eq!(decoded_ok, 30, "decoder missed frames!");
     }

@@ -35,12 +35,14 @@ pub struct ClientStatsSnapshot {
     pub connected: bool,
     pub disconnect_reason: Option<String>,
     pub fps: f32,
+    pub rx_fps: f32,
     pub rtt_ms: f32,
     pub bitrate_kbps: u32,
     pub packets_received: u64,
     pub fec_recoveries: u64,
     pub dropped_frames: u64,
     pub decoded_frames: u64,
+    pub decode_errors: u64,
     pub audio_frames: u64,
     pub audio_active: bool,
 }
@@ -71,11 +73,13 @@ struct ClientShared {
 
     rtt_us: AtomicU32,
     fps_x10: AtomicU32,
+    rx_fps_x10: AtomicU32,
     kbps: AtomicU32,
     packets_rx: AtomicU64,
     fec_rec: AtomicU64,
     dropped_frames: AtomicU64,
     decoded_frames: AtomicU64,
+    decode_errors: AtomicU64,
     audio_frames: AtomicU64,
     repaint_ctx: Option<egui::Context>,
 }
@@ -255,11 +259,13 @@ impl ClientEngine {
             audio_jitter: Mutex::new(AudioJitterBuffer::new(2, 6)),
             rtt_us: AtomicU32::new(0),
             fps_x10: AtomicU32::new(0),
+            rx_fps_x10: AtomicU32::new(0),
             kbps: AtomicU32::new(0),
             packets_rx: AtomicU64::new(0),
             fec_rec: AtomicU64::new(0),
             dropped_frames: AtomicU64::new(0),
             decoded_frames: AtomicU64::new(0),
+            decode_errors: AtomicU64::new(0),
             audio_frames: AtomicU64::new(0),
             repaint_ctx,
         });
@@ -379,12 +385,14 @@ impl ClientEngine {
             connected: disc.is_none() && !self.shared.stop.load(Ordering::Relaxed),
             disconnect_reason: disc,
             fps: self.shared.fps_x10.load(Ordering::Relaxed) as f32 / 10.0,
+            rx_fps: self.shared.rx_fps_x10.load(Ordering::Relaxed) as f32 / 10.0,
             rtt_ms: self.shared.rtt_us.load(Ordering::Relaxed) as f32 / 1000.0,
             bitrate_kbps: self.shared.kbps.load(Ordering::Relaxed),
             packets_received: self.shared.packets_rx.load(Ordering::Relaxed),
             fec_recoveries: self.shared.fec_rec.load(Ordering::Relaxed),
             dropped_frames: self.shared.dropped_frames.load(Ordering::Relaxed),
             decoded_frames: self.shared.decoded_frames.load(Ordering::Relaxed),
+            decode_errors: self.shared.decode_errors.load(Ordering::Relaxed),
             audio_frames: self.shared.audio_frames.load(Ordering::Relaxed),
             audio_active: self.shared.audio_active.load(Ordering::Relaxed),
         }
@@ -440,6 +448,7 @@ fn client_rx_loop(shared: Arc<ClientShared>, epoch: Instant) {
     let mut last_pli = Instant::now() - Duration::from_secs(1);
     let mut stat_start = Instant::now();
     let mut stat_bytes = 0u64;
+    let mut stat_rx_frames = 0u32;
 
     while !shared.stop.load(Ordering::Relaxed) {
         if last_rx.elapsed() > Duration::from_secs(6) {
@@ -509,6 +518,7 @@ fn client_rx_loop(shared: Arc<ClientShared>, epoch: Instant) {
                 let mut need_pli = outcome.request_keyframe;
 
                 if let Some(frame) = outcome.frame {
+                    stat_rx_frames += 1;
                     let (lock, cv) = &shared.encoded_queue;
                     let mut q = lock.lock();
                     if frame.is_keyframe {
@@ -516,16 +526,17 @@ fn client_rx_loop(shared: Arc<ClientShared>, epoch: Instant) {
                         q.waiting_for_keyframe = false;
                         q.frames.push_back((true, frame.data));
                         cv.notify_one();
-                    } else if !q.waiting_for_keyframe {
-                        if q.frames.len() >= 4 {
-                            // Decoder fell behind: drop pending P-frames cleanly and request IDR
-                            q.frames.clear();
-                            q.waiting_for_keyframe = true;
-                            need_pli = true;
-                        } else {
-                            q.frames.push_back((false, frame.data));
-                            cv.notify_one();
-                        }
+                    } else if q.waiting_for_keyframe {
+                        // Keep requesting an IDR keyframe until one arrives
+                        need_pli = true;
+                    } else if q.frames.len() >= 12 {
+                        // Decoder genuinely fell far behind: reset cleanly and request IDR
+                        q.frames.clear();
+                        q.waiting_for_keyframe = true;
+                        need_pli = true;
+                    } else {
+                        q.frames.push_back((false, frame.data));
+                        cv.notify_one();
                     }
                 }
 
@@ -583,8 +594,12 @@ fn client_rx_loop(shared: Arc<ClientShared>, epoch: Instant) {
             shared
                 .kbps
                 .store(((stat_bytes as f32 * 8.0 / 1000.0) / secs) as u32, Ordering::Relaxed);
+            shared
+                .rx_fps_x10
+                .store(((stat_rx_frames as f32 / secs) * 10.0) as u32, Ordering::Relaxed);
             stat_start = Instant::now();
             stat_bytes = 0;
+            stat_rx_frames = 0;
         }
     }
 
@@ -606,13 +621,18 @@ fn client_decode_loop(shared: Arc<ClientShared>) {
     let mut fps_start = Instant::now();
     let mut fps_count = 0u32;
     let mut last_diag = Instant::now();
+    let mut last_pli = Instant::now() - Duration::from_secs(1);
+    let mut consecutive_errs = 0u32;
 
     loop {
         let frame_bytes = {
             let (lock, cv) = &shared.encoded_queue;
             let mut q = lock.lock();
             while q.frames.is_empty() && !q.closed && !shared.stop.load(Ordering::Relaxed) {
-                cv.wait(&mut q);
+                let res = cv.wait_for(&mut q, Duration::from_millis(500));
+                if res.timed_out() && fps_start.elapsed() >= Duration::from_millis(1500) {
+                    shared.fps_x10.store(0, Ordering::Relaxed);
+                }
             }
             if q.closed || shared.stop.load(Ordering::Relaxed) {
                 break;
@@ -626,6 +646,7 @@ fn client_decode_loop(shared: Arc<ClientShared>) {
 
         match decoder.decode_into_color_image(&bytes) {
             Ok(Some(img)) => {
+                consecutive_errs = 0;
                 gen += 1;
                 shared.decoded_frames.fetch_add(1, Ordering::Relaxed);
                 let [w, h] = img.size;
@@ -648,12 +669,14 @@ fn client_decode_loop(shared: Arc<ClientShared>) {
                         .store((dec_fps * 10.0) as u32, Ordering::Relaxed);
                     if last_diag.elapsed() >= Duration::from_secs(5) {
                         tracing::info!(
-                            "Client stream: dec={:.1} fps, rtt={:.1} ms, {} kbps, fec_rec={}, dropped={}",
+                            "Client stream: dec={:.1} fps, rx={:.1} fps, rtt={:.1} ms, {} kbps, fec_rec={}, dropped={}, dec_err={}",
                             dec_fps,
+                            shared.rx_fps_x10.load(Ordering::Relaxed) as f32 / 10.0,
                             shared.rtt_us.load(Ordering::Relaxed) as f32 / 1000.0,
                             shared.kbps.load(Ordering::Relaxed),
                             shared.fec_rec.load(Ordering::Relaxed),
-                            shared.dropped_frames.load(Ordering::Relaxed)
+                            shared.dropped_frames.load(Ordering::Relaxed),
+                            shared.decode_errors.load(Ordering::Relaxed)
                         );
                         last_diag = Instant::now();
                     }
@@ -662,11 +685,23 @@ fn client_decode_loop(shared: Arc<ClientShared>) {
                 }
             }
             Ok(None) => {}
-            Err(_) => {
-                send_encrypted(
-                    &shared,
-                    &SessionMessage::KeyframeRequest { reason_code: 3 },
-                );
+            Err(e) => {
+                shared.decode_errors.fetch_add(1, Ordering::Relaxed);
+                consecutive_errs += 1;
+                tracing::debug!("H.264 decode error (#{consecutive_errs}): {e}");
+                if consecutive_errs >= 3 {
+                    if let Ok(fresh) = VideoDecoder::new() {
+                        decoder = fresh;
+                    }
+                    consecutive_errs = 0;
+                }
+                if last_pli.elapsed() > Duration::from_millis(350) {
+                    last_pli = Instant::now();
+                    send_encrypted(
+                        &shared,
+                        &SessionMessage::KeyframeRequest { reason_code: 3 },
+                    );
+                }
             }
         }
     }

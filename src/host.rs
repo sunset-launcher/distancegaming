@@ -486,7 +486,8 @@ fn host_rx_loop(
                             let _ = injector.inject(item.event);
                         }
                     }
-                    SessionMessage::KeyframeRequest { .. } => {
+                    SessionMessage::KeyframeRequest { reason_code } => {
+                        tracing::debug!("Received KeyframeRequest (reason={reason_code})");
                         shared.force_idr.store(true, Ordering::Relaxed);
                     }
                     SessionMessage::Ping { client_ts_us } => {
@@ -652,15 +653,23 @@ fn host_encode_loop(
         let chunks = encode_frame_fec(frame_id, &encoded, is_keyframe, settings.fec_group_size);
         frame_id = frame_id.wrapping_add(1);
 
+        let total_chunks = chunks.len();
         let mut sent_bytes = 0u64;
         let mut sent_pkts = 0u64;
-        for chunk in chunks {
+        for (idx, chunk) in chunks.into_iter().enumerate() {
             if seal_session_message(&cipher, session_id, &chunk, &mut plain, &mut ct, &mut pkt)
                 .is_ok()
             {
                 if sock.send_to(&pkt, peer_addr).is_ok() {
                     sent_bytes += pkt.len() as u64;
                     sent_pkts += 1;
+                }
+            }
+            // Gentle busy-spin pacing on large IDR bursts to prevent Wi-Fi/router UDP tail-drop
+            if total_chunks > 24 && (idx & 7) == 7 {
+                let until = Instant::now() + Duration::from_micros(25);
+                while Instant::now() < until {
+                    std::hint::spin_loop();
                 }
             }
         }

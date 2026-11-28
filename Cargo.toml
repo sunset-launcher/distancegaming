@@ -1,6 +1,6 @@
 [package]
 name = "distancegaming"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 description = "Ultra-low-latency AnyDesk-style remote PC control and game streaming over UDP with white IP"
 

@@ -918,11 +918,13 @@ impl DistanceGamingApp {
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new(format!(
-                                    "{} | {:.0} FPS | RTT {:.1} ms | {:.1} Mbps | FEC {}",
+                                    "{} | {:.0}/{:.0} FPS | RTT {:.1} ms | {:.1} Mbps | Drop {} | FEC {}",
                                     stats.remote_addr,
                                     stats.fps,
+                                    stats.rx_fps,
                                     stats.rtt_ms,
                                     stats.bitrate_kbps as f32 / 1000.0,
+                                    stats.dropped_frames,
                                     stats.fec_recoveries
                                 ))
                                 .color(Color32::from_rgb(229, 231, 235))
