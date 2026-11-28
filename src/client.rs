@@ -2,9 +2,7 @@ use crate::audio::adpcm::decode_stereo_ima_adpcm;
 use crate::audio::jitter::AudioJitterBuffer;
 use crate::audio::{create_audio_player, AudioPlayer};
 use crate::config::{ClientConfig, StreamSettings};
-use crate::crypto::{
-    compute_auth_tag, derive_session_keys, fill_random, SessionCipher,
-};
+use crate::crypto::{compute_auth_tag, derive_session_keys, fill_random, SessionCipher};
 use crate::fec::FrameReassembler;
 use crate::net::create_tuned_udp_socket;
 use crate::protocol::{
@@ -12,8 +10,9 @@ use crate::protocol::{
     DecodedDatagram, HandshakePacket, InputEvent, SequencedInput, SessionMessage,
     PROTOCOL_VERSION,
 };
-use crate::video::codec::{DecodedImage, VideoDecoder};
+use crate::video::codec::VideoDecoder;
 use anyhow::{bail, Context, Result};
+use egui::ColorImage;
 use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
@@ -27,7 +26,7 @@ pub struct DecodedFrameSnapshot {
     pub generation: u64,
     pub width: usize,
     pub height: usize,
-    pub rgba: Vec<u8>,
+    pub image: Arc<ColorImage>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -46,8 +45,9 @@ pub struct ClientStatsSnapshot {
     pub audio_active: bool,
 }
 
-struct LatestEncodedSlot {
-    pending: Option<Vec<u8>>,
+struct EncodedQueue {
+    frames: VecDeque<(bool, Vec<u8>)>,
+    waiting_for_keyframe: bool,
     closed: bool,
 }
 
@@ -65,7 +65,7 @@ struct ClientShared {
     tx_lock: Mutex<()>,
     resend_queue: Mutex<VecDeque<(SequencedInput, Instant)>>,
 
-    encoded_slot: (Mutex<LatestEncodedSlot>, Condvar),
+    encoded_queue: (Mutex<EncodedQueue>, Condvar),
     decoded_frame: Mutex<Option<DecodedFrameSnapshot>>,
     audio_jitter: Mutex<AudioJitterBuffer>,
 
@@ -243,9 +243,10 @@ impl ClientEngine {
             input_seq: AtomicU32::new(1),
             tx_lock: Mutex::new(()),
             resend_queue: Mutex::new(VecDeque::with_capacity(32)),
-            encoded_slot: (
-                Mutex::new(LatestEncodedSlot {
-                    pending: None,
+            encoded_queue: (
+                Mutex::new(EncodedQueue {
+                    frames: VecDeque::with_capacity(6),
+                    waiting_for_keyframe: false,
                     closed: false,
                 }),
                 Condvar::new(),
@@ -323,10 +324,7 @@ impl ClientEngine {
         for &ev in events {
             let seq = self.shared.input_seq.fetch_add(1, Ordering::Relaxed);
             let item = SequencedInput { seq, event: ev };
-            if matches!(
-                ev,
-                InputEvent::Key { .. } | InputEvent::MouseButton { .. }
-            ) {
+            if matches!(ev, InputEvent::Key { .. } | InputEvent::MouseButton { .. }) {
                 if resend.len() >= 32 {
                     resend.pop_front();
                 }
@@ -399,7 +397,7 @@ impl ClientEngine {
     pub fn disconnect(&self) {
         if !self.shared.stop.swap(true, Ordering::Relaxed) {
             send_encrypted(&self.shared, &SessionMessage::Disconnect);
-            let (lock, cv) = &self.shared.encoded_slot;
+            let (lock, cv) = &self.shared.encoded_queue;
             lock.lock().closed = true;
             cv.notify_all();
         }
@@ -508,19 +506,35 @@ fn client_rx_loop(shared: Arc<ClientShared>, epoch: Instant) {
                 shared.fec_rec.store(fec_rec, Ordering::Relaxed);
                 shared.dropped_frames.store(dropped, Ordering::Relaxed);
 
-                if outcome.request_keyframe && last_pli.elapsed() > Duration::from_millis(150) {
+                let mut need_pli = outcome.request_keyframe;
+
+                if let Some(frame) = outcome.frame {
+                    let (lock, cv) = &shared.encoded_queue;
+                    let mut q = lock.lock();
+                    if frame.is_keyframe {
+                        q.frames.clear();
+                        q.waiting_for_keyframe = false;
+                        q.frames.push_back((true, frame.data));
+                        cv.notify_one();
+                    } else if !q.waiting_for_keyframe {
+                        if q.frames.len() >= 4 {
+                            // Decoder fell behind: drop pending P-frames cleanly and request IDR
+                            q.frames.clear();
+                            q.waiting_for_keyframe = true;
+                            need_pli = true;
+                        } else {
+                            q.frames.push_back((false, frame.data));
+                            cv.notify_one();
+                        }
+                    }
+                }
+
+                if need_pli && last_pli.elapsed() > Duration::from_millis(350) {
                     last_pli = Instant::now();
                     send_encrypted(
                         &shared,
                         &SessionMessage::KeyframeRequest { reason_code: 2 },
                     );
-                }
-
-                if let Some(frame) = outcome.frame {
-                    let (lock, cv) = &shared.encoded_slot;
-                    let mut slot = lock.lock();
-                    slot.pending = Some(frame.data);
-                    cv.notify_one();
                 }
             }
             SessionMessage::AudioFrame {
@@ -574,7 +588,7 @@ fn client_rx_loop(shared: Arc<ClientShared>, epoch: Instant) {
         }
     }
 
-    let (lock, cv) = &shared.encoded_slot;
+    let (lock, cv) = &shared.encoded_queue;
     lock.lock().closed = true;
     cv.notify_all();
 }
@@ -588,41 +602,37 @@ fn client_decode_loop(shared: Arc<ClientShared>) {
             return;
         }
     };
-    let mut decoded = DecodedImage {
-        width: 0,
-        height: 0,
-        rgba: Vec::new(),
-    };
     let mut gen = 0u64;
     let mut fps_start = Instant::now();
     let mut fps_count = 0u32;
 
     loop {
         let frame_bytes = {
-            let (lock, cv) = &shared.encoded_slot;
-            let mut slot = lock.lock();
-            while slot.pending.is_none() && !slot.closed && !shared.stop.load(Ordering::Relaxed) {
-                cv.wait(&mut slot);
+            let (lock, cv) = &shared.encoded_queue;
+            let mut q = lock.lock();
+            while q.frames.is_empty() && !q.closed && !shared.stop.load(Ordering::Relaxed) {
+                cv.wait(&mut q);
             }
-            if slot.closed || shared.stop.load(Ordering::Relaxed) {
+            if q.closed || shared.stop.load(Ordering::Relaxed) {
                 break;
             }
-            slot.pending.take()
+            q.frames.pop_front().map(|(_, b)| b)
         };
 
         let Some(bytes) = frame_bytes else {
             continue;
         };
 
-        match decoder.decode_into(&bytes, &mut decoded) {
-            Ok(true) => {
+        match decoder.decode_into_color_image(&bytes) {
+            Ok(Some(img)) => {
                 gen += 1;
                 shared.decoded_frames.fetch_add(1, Ordering::Relaxed);
+                let [w, h] = img.size;
                 *shared.decoded_frame.lock() = Some(DecodedFrameSnapshot {
                     generation: gen,
-                    width: decoded.width,
-                    height: decoded.height,
-                    rgba: decoded.rgba.clone(),
+                    width: w,
+                    height: h,
+                    image: Arc::new(img),
                 });
                 if let Some(ref ctx) = shared.repaint_ctx {
                     ctx.request_repaint();
@@ -639,7 +649,7 @@ fn client_decode_loop(shared: Arc<ClientShared>) {
                     fps_count = 0;
                 }
             }
-            Ok(false) => {}
+            Ok(None) => {}
             Err(_) => {
                 send_encrypted(
                     &shared,
@@ -700,4 +710,3 @@ fn client_keepalive_loop(shared: Arc<ClientShared>, epoch: Instant) {
         thread::sleep(Duration::from_millis(5));
     }
 }
-

@@ -1,9 +1,10 @@
-use crate::audio::{create_audio_capturer, adpcm::encode_stereo_ima_adpcm, AudioCapturer, AUDIO_CHANNELS, AUDIO_SAMPLES_PER_CH, AUDIO_SAMPLE_RATE};
-use crate::capture::{create_capturer, ScreenCapturer};
-use crate::config::{HostConfig, StreamSettings};
-use crate::crypto::{
-    derive_session_keys, fill_random, random_u32, verify_auth_tag, SessionCipher,
+use crate::audio::{
+    adpcm::encode_stereo_ima_adpcm, create_audio_capturer, AudioCapturer, AUDIO_CHANNELS,
+    AUDIO_SAMPLES_PER_CH, AUDIO_SAMPLE_RATE,
 };
+use crate::capture::{create_capturer, FrameMeta, ScreenCapturer};
+use crate::config::{HostConfig, StreamSettings};
+use crate::crypto::{derive_session_keys, fill_random, random_u32, verify_auth_tag, SessionCipher};
 use crate::fec::encode_frame_fec;
 use crate::input::{create_injector, InputInjector};
 use crate::net::create_tuned_udp_socket;
@@ -14,7 +15,7 @@ use crate::protocol::{
 use crate::video::codec::VideoEncoder;
 use crate::video::yuv::BgraToI420Converter;
 use anyhow::{Context, Result};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use std::collections::{HashMap, VecDeque};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -50,11 +51,23 @@ struct ActiveSession {
     last_seen: Instant,
 }
 
+struct CaptureSlot {
+    buf: Vec<u8>,
+    meta: Option<FrameMeta>,
+    settings: StreamSettings,
+    peer_addr: Option<SocketAddr>,
+    session_id: u32,
+    cipher: Option<Arc<SessionCipher>>,
+    ready: bool,
+    closed: bool,
+}
+
 struct HostShared {
     password: String,
     active: RwLock<Option<ActiveSession>>,
     stop: AtomicBool,
     force_idr: AtomicBool,
+    capture_slot: (Mutex<CaptureSlot>, Condvar),
     capture_backend: String,
     input_backend: String,
     audio_backend: String,
@@ -107,11 +120,25 @@ impl HostEngine {
             .map(|a| a.backend_name().to_string())
             .unwrap_or_else(|| "Disabled".to_string());
 
+        let default_settings = config.settings.sanitized();
         let shared = Arc::new(HostShared {
             password: config.password.clone(),
             active: RwLock::new(None),
             stop: AtomicBool::new(false),
             force_idr: AtomicBool::new(true),
+            capture_slot: (
+                Mutex::new(CaptureSlot {
+                    buf: Vec::with_capacity(1920 * 1080 * 4),
+                    meta: None,
+                    settings: default_settings,
+                    peer_addr: None,
+                    session_id: 0,
+                    cipher: None,
+                    ready: false,
+                    closed: false,
+                }),
+                Condvar::new(),
+            ),
             capture_backend,
             input_backend,
             audio_backend,
@@ -122,7 +149,6 @@ impl HostEngine {
         });
 
         let mut threads = Vec::new();
-        let default_settings = config.settings.sanitized();
 
         // 1. UDP Receive & Control Thread
         {
@@ -136,14 +162,25 @@ impl HostEngine {
             threads.push(handle);
         }
 
-        // 2. Video Capture + Encode + Send Thread
+        // 2a. Screen Capture Thread
+        {
+            let shared = Arc::clone(&shared);
+            let handle = thread::Builder::new()
+                .name("dg-host-cap".into())
+                .spawn(move || {
+                    host_capture_loop(shared, capturer);
+                })?;
+            threads.push(handle);
+        }
+
+        // 2b. Video Encode + FEC + UDP Send Thread (runs concurrently with capture)
         {
             let sock = Arc::clone(&sock);
             let shared = Arc::clone(&shared);
             let handle = thread::Builder::new()
-                .name("dg-host-video".into())
+                .name("dg-host-enc".into())
                 .spawn(move || {
-                    host_video_loop(sock, shared, capturer, default_settings);
+                    host_encode_loop(sock, shared, default_settings);
                 })?;
             threads.push(handle);
         }
@@ -201,12 +238,15 @@ impl HostEngine {
 
     pub fn stop(&self) {
         self.shared.stop.store(true, Ordering::Relaxed);
+        let (lock, cv) = &self.shared.capture_slot;
+        lock.lock().closed = true;
+        cv.notify_all();
     }
 }
 
 impl Drop for HostEngine {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Relaxed);
+        self.stop();
         // Send Disconnect best-effort if connected
         if let Some(sess) = self.shared.active.read().as_ref() {
             if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
@@ -484,30 +524,8 @@ fn host_rx_loop(
     }
 }
 
-fn host_video_loop(
-    sock: Arc<UdpSocket>,
-    shared: Arc<HostShared>,
-    mut capturer: Box<dyn ScreenCapturer>,
-    initial_settings: StreamSettings,
-) {
-    let mut conv = BgraToI420Converter::new();
-    let mut encoder = match VideoEncoder::new(initial_settings.bitrate_kbps, initial_settings.fps) {
-        Ok(e) => e,
-        Err(e) => {
-            tracing::error!("Failed to initialize H.264 encoder: {e}");
-            return;
-        }
-    };
-
-    let mut raw_frame = Vec::with_capacity(1920 * 1080 * 4);
-    let mut plain = Vec::with_capacity(1200);
-    let mut ct = Vec::with_capacity(1220);
-    let mut pkt = Vec::with_capacity(1240);
-
-    let mut frame_id = 1u32;
-    let mut stat_win_start = Instant::now();
-    let mut stat_frames = 0u32;
-    let mut stat_bytes = 0u64;
+fn host_capture_loop(shared: Arc<HostShared>, mut capturer: Box<dyn ScreenCapturer>) {
+    let mut local_buf = Vec::with_capacity(1920 * 1080 * 4);
     let mut next_deadline = Instant::now();
 
     while !shared.stop.load(Ordering::Relaxed) {
@@ -524,8 +542,6 @@ fn host_video_loop(
             continue;
         };
 
-        let _ = encoder.update_params(settings.bitrate_kbps, settings.fps);
-
         let frame_interval = Duration::from_secs_f64(1.0 / (settings.fps.max(15) as f64));
         let now = Instant::now();
         if next_deadline > now {
@@ -533,18 +549,84 @@ fn host_video_loop(
         }
         next_deadline = (next_deadline + frame_interval).max(Instant::now());
 
-        let meta = match capturer.capture_frame(&mut raw_frame) {
+        let meta = match capturer.capture_frame(&mut local_buf) {
             Ok(Some(m)) => m,
             Ok(None) => continue,
             Err(e) => {
                 tracing::debug!("Screen capture error: {e}");
-                thread::sleep(Duration::from_millis(10));
+                thread::sleep(Duration::from_millis(8));
                 continue;
             }
         };
 
+        let (lock, cv) = &shared.capture_slot;
+        let mut slot = lock.lock();
+        if slot.closed {
+            break;
+        }
+        std::mem::swap(&mut slot.buf, &mut local_buf);
+        slot.meta = Some(meta);
+        slot.settings = settings;
+        slot.peer_addr = Some(peer_addr);
+        slot.session_id = session_id;
+        slot.cipher = Some(cipher);
+        slot.ready = true;
+        cv.notify_one();
+    }
+}
+
+fn host_encode_loop(
+    sock: Arc<UdpSocket>,
+    shared: Arc<HostShared>,
+    initial_settings: StreamSettings,
+) {
+    let mut conv = BgraToI420Converter::new();
+    let mut encoder = match VideoEncoder::new(initial_settings.bitrate_kbps, initial_settings.fps) {
+        Ok(e) => e,
+        Err(e) => {
+            tracing::error!("Failed to initialize H.264 encoder: {e}");
+            return;
+        }
+    };
+
+    let mut local_buf = Vec::with_capacity(1920 * 1080 * 4);
+    let mut plain = Vec::with_capacity(1200);
+    let mut ct = Vec::with_capacity(1220);
+    let mut pkt = Vec::with_capacity(1240);
+
+    let mut frame_id = 1u32;
+    let mut stat_win_start = Instant::now();
+    let mut stat_frames = 0u32;
+    let mut stat_bytes = 0u64;
+
+    while !shared.stop.load(Ordering::Relaxed) {
+        let (meta, settings, peer_addr, session_id, cipher) = {
+            let (lock, cv) = &shared.capture_slot;
+            let mut slot = lock.lock();
+            while !slot.ready && !slot.closed && !shared.stop.load(Ordering::Relaxed) {
+                cv.wait(&mut slot);
+            }
+            if slot.closed || shared.stop.load(Ordering::Relaxed) {
+                break;
+            }
+            std::mem::swap(&mut local_buf, &mut slot.buf);
+            slot.ready = false;
+            let Some(meta) = slot.meta.take() else {
+                continue;
+            };
+            let Some(peer_addr) = slot.peer_addr else {
+                continue;
+            };
+            let Some(cipher) = slot.cipher.take() else {
+                continue;
+            };
+            (meta, slot.settings, peer_addr, slot.session_id, cipher)
+        };
+
+        let _ = encoder.update_params(settings.bitrate_kbps, settings.fps);
+
         let (y, u, v, w, h) = conv.convert(
-            &raw_frame,
+            &local_buf,
             meta.width,
             meta.height,
             meta.stride,
@@ -564,9 +646,10 @@ fn host_video_loop(
         let chunks = encode_frame_fec(frame_id, &encoded, is_keyframe, settings.fec_group_size);
         frame_id = frame_id.wrapping_add(1);
 
+        let total_chunks = chunks.len();
         let mut sent_bytes = 0u64;
         let mut sent_pkts = 0u64;
-        for chunk in chunks {
+        for (idx, chunk) in chunks.into_iter().enumerate() {
             if seal_session_message(&cipher, session_id, &chunk, &mut plain, &mut ct, &mut pkt)
                 .is_ok()
             {
@@ -574,6 +657,10 @@ fn host_video_loop(
                     sent_bytes += pkt.len() as u64;
                     sent_pkts += 1;
                 }
+            }
+            // Micro-pace large bursts (e.g. IDR keyframes) to prevent router UDP tail-drop
+            if total_chunks > 16 && (idx & 7) == 7 {
+                thread::sleep(Duration::from_micros(90));
             }
         }
 
@@ -653,4 +740,3 @@ fn host_audio_loop(
         }
     }
 }
-

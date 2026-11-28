@@ -1,7 +1,8 @@
 use anyhow::{bail, Context, Result};
+use egui::{Color32, ColorImage};
 use openh264::decoder::{Decoder, DecoderConfig};
 use openh264::encoder::{
-    BitRate, Complexity, Encoder, EncoderConfig, FrameRate, FrameType, IntraFramePeriod,
+    BitRate, Complexity, Encoder, EncoderConfig, FrameRate, FrameType, IntraFramePeriod, QpRange,
     RateControlMode, SpsPpsStrategy, UsageType,
 };
 use openh264::formats::{YUVSlices, YUVSource};
@@ -31,15 +32,25 @@ impl VideoEncoder {
 
     fn build_encoder(bitrate_kbps: u32, fps: u16) -> Result<Encoder> {
         let bps = bitrate_kbps.saturating_mul(1000).clamp(500_000, 60_000_000);
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 8) as u16;
         let config = EncoderConfig::new()
             .bitrate(BitRate::from_bps(bps))
             .max_frame_rate(FrameRate::from_hz(fps.max(15) as f32))
             .rate_control_mode(RateControlMode::Bitrate)
-            .skip_frames(false)
+            .skip_frames(true)
+            .num_threads(threads)
+            .max_slice_len(14_000)
             .usage_type(UsageType::CameraVideoRealTime)
             .sps_pps_strategy(SpsPpsStrategy::ConstantId)
             .complexity(Complexity::Low)
-            .intra_frame_period(IntraFramePeriod::from_num_frames((fps as u32) * 3))
+            .background_detection(false)
+            .scene_change_detect(false)
+            .adaptive_quantization(false)
+            .qp(QpRange::new(22, 42))
+            .intra_frame_period(IntraFramePeriod::from_num_frames((fps as u32) * 5))
             .debug(false);
 
         Encoder::with_api_config(OpenH264API::from_source(), config)
@@ -97,14 +108,9 @@ impl VideoEncoder {
     }
 }
 
-pub struct DecodedImage {
-    pub width: usize,
-    pub height: usize,
-    pub rgba: Vec<u8>,
-}
-
 pub struct VideoDecoder {
     decoder: Decoder,
+    rgba_scratch: Vec<u8>,
 }
 
 impl VideoDecoder {
@@ -112,47 +118,53 @@ impl VideoDecoder {
         let cfg = DecoderConfig::new().debug(false);
         let decoder = Decoder::with_api_config(OpenH264API::from_source(), cfg)
             .context("failed to initialize OpenH264 decoder")?;
-        Ok(Self { decoder })
+        Ok(Self {
+            decoder,
+            rgba_scratch: Vec::new(),
+        })
     }
 
-    pub fn decode_into(&mut self, annex_b: &[u8], out: &mut DecodedImage) -> Result<bool> {
+    pub fn decode_into_color_image(&mut self, annex_b: &[u8]) -> Result<Option<ColorImage>> {
         if annex_b.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
 
-        // OpenH264's decode_frame_no_delay accepts an Annex-B frame; fall back to per-NAL if needed.
         if let Ok(Some(yuv)) = self.decoder.decode(annex_b) {
-            let (w, h) = yuv.dimensions();
-            if w > 0 && h > 0 {
-                let need = w * h * 4;
-                if out.rgba.len() != need {
-                    out.rgba.resize(need, 255);
-                }
-                yuv.write_rgba8(&mut out.rgba);
-                out.width = w;
-                out.height = h;
-                return Ok(true);
-            }
+            return Ok(Self::yuv_to_color_image(&yuv, &mut self.rgba_scratch));
         }
 
-        let mut got_frame = false;
+        let mut last_img = None;
         for nal in openh264::nal_units(annex_b) {
             if let Ok(Some(yuv)) = self.decoder.decode(nal) {
-                let (w, h) = yuv.dimensions();
-                if w > 0 && h > 0 {
-                    let need = w * h * 4;
-                    if out.rgba.len() != need {
-                        out.rgba.resize(need, 255);
-                    }
-                    yuv.write_rgba8(&mut out.rgba);
-                    out.width = w;
-                    out.height = h;
-                    got_frame = true;
+                if let Some(img) = Self::yuv_to_color_image(&yuv, &mut self.rgba_scratch) {
+                    last_img = Some(img);
                 }
             }
         }
+        Ok(last_img)
+    }
 
-        Ok(got_frame)
+    fn yuv_to_color_image(
+        yuv: &openh264::decoder::DecodedYUV<'_>,
+        rgba_scratch: &mut Vec<u8>,
+    ) -> Option<ColorImage> {
+        let (w, h) = yuv.dimensions();
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let need = w * h * 4;
+        if rgba_scratch.len() != need {
+            rgba_scratch.resize(need, 255);
+        }
+        yuv.write_rgba8(rgba_scratch);
+        let pixels = rgba_scratch
+            .chunks_exact(4)
+            .map(|c| Color32::from_rgba_premultiplied(c[0], c[1], c[2], c[3]))
+            .collect();
+        Some(ColorImage {
+            size: [w, h],
+            pixels,
+        })
     }
 }
 
@@ -181,20 +193,13 @@ mod tests {
 
         let mut enc = VideoEncoder::new(4000, 60).unwrap();
         let mut dec = VideoDecoder::new().unwrap();
-        let mut decoded = DecodedImage {
-            width: 0,
-            height: 0,
-            rgba: Vec::new(),
-        };
 
         let (bitstream, is_idr) = enc.encode_i420(y, u, v, dw, dh, true).unwrap();
         assert!(is_idr);
         assert!(!bitstream.is_empty());
 
-        let ok = dec.decode_into(&bitstream, &mut decoded).unwrap();
-        assert!(ok);
-        assert_eq!((decoded.width, decoded.height), (w, h));
-        assert_eq!(decoded.rgba.len(), w * h * 4);
+        let img = dec.decode_into_color_image(&bitstream).unwrap().unwrap();
+        assert_eq!(img.size, [w, h]);
+        assert_eq!(img.pixels.len(), w * h);
     }
 }
-

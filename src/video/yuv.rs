@@ -1,23 +1,36 @@
+use openh264::formats::{BgraSliceU8, RgbaSliceU8, YUVBuffer, YUVSource};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelFormat {
     Bgra8,
     Rgba8,
 }
 
-/// Reusable BGRA/RGBA -> planar I420 converter with optional aspect-preserving downscaling
-/// and even-dimension clamping required by H.264.
+/// Reusable BGRA/RGBA -> planar I420 converter.
+/// Uses `openh264`'s SIMD converter directly on native 1:1 packed buffers,
+/// and cached X/Y lookup tables (zero inner-loop divisions) when downscaling.
 pub struct BgraToI420Converter {
-    buf: Vec<u8>,
+    simd_yuv: Option<YUVBuffer>,
+    scaled_buf: Vec<u8>,
     width: usize,
     height: usize,
+    using_simd: bool,
+    cached_dims: (usize, usize, usize, usize, usize),
+    x_lut: Vec<usize>,
+    y_lut: Vec<usize>,
 }
 
 impl BgraToI420Converter {
     pub fn new() -> Self {
         Self {
-            buf: Vec::new(),
+            simd_yuv: None,
+            scaled_buf: Vec::new(),
             width: 0,
             height: 0,
+            using_simd: false,
+            cached_dims: (0, 0, 0, 0, 0),
+            x_lut: Vec::new(),
+            y_lut: Vec::new(),
         }
     }
 
@@ -59,99 +72,115 @@ impl BgraToI420Converter {
         self.width = dst_w;
         self.height = dst_h;
 
+        // Fast SIMD path when dimensions are already even and packed without downscale
+        if dst_w == src_w && dst_h == src_h && src_stride == src_w * 4 && src.len() >= dst_w * dst_h * 4 {
+            let need_new = self
+                .simd_yuv
+                .as_ref()
+                .is_none_or(|b| b.dimensions() != (dst_w, dst_h));
+            if need_new {
+                self.simd_yuv = Some(YUVBuffer::new(dst_w, dst_h));
+            }
+            let yuv = self.simd_yuv.as_mut().unwrap();
+            let packed = &src[..dst_w * dst_h * 4];
+            match format {
+                PixelFormat::Bgra8 => yuv.read_bgra8(BgraSliceU8::new(packed, (dst_w, dst_h))),
+                PixelFormat::Rgba8 => yuv.read_rgba8(RgbaSliceU8::new(packed, (dst_w, dst_h))),
+            }
+            self.using_simd = true;
+            return self.planes();
+        }
+
+        self.using_simd = false;
         let y_len = dst_w * dst_h;
         let uv_len = y_len / 4;
         let total = y_len + 2 * uv_len;
-        if self.buf.len() != total {
-            self.buf.resize(total, 0);
+        if self.scaled_buf.len() != total {
+            self.scaled_buf.resize(total, 0);
         }
 
-        let (y_plane, uv_buf) = self.buf.split_at_mut(y_len);
-        let (u_plane, v_plane) = uv_buf.split_at_mut(uv_len);
+        let dims_key = (src_w, src_h, src_stride, dst_w, dst_h);
+        if self.cached_dims != dims_key {
+            self.cached_dims = dims_key;
+            self.x_lut.clear();
+            self.x_lut.reserve(dst_w);
+            for dx in 0..dst_w {
+                self.x_lut.push((dx * src_w / dst_w) * 4);
+            }
+            self.y_lut.clear();
+            self.y_lut.reserve(dst_h);
+            for dy in 0..dst_h {
+                self.y_lut.push((dy * src_h / dst_h) * src_stride);
+            }
+        }
 
-        let same_size = dst_w == src_w && dst_h == src_h;
+        let (y_plane, uv_buf) = self.scaled_buf.split_at_mut(y_len);
+        let (u_plane, v_plane) = uv_buf.split_at_mut(uv_len);
         let half_w = dst_w / 2;
 
-        // Precompute integer source coordinate maps when scaling.
         let (r_off, g_off, b_off) = match format {
             PixelFormat::Bgra8 => (2usize, 1usize, 0usize),
             PixelFormat::Rgba8 => (0usize, 1usize, 2usize),
         };
 
         for dy in 0..dst_h {
-            let sy = if same_size { dy } else { dy * src_h / dst_h };
-            let row_start = sy * src_stride;
-            let row = &src[row_start..];
+            let row = &src[self.y_lut[dy]..];
             let y_row = &mut y_plane[dy * dst_w..(dy + 1) * dst_w];
 
-            if same_size {
-                for dx in 0..dst_w {
-                    let p = dx * 4;
-                    let r = row[p + r_off] as i32;
-                    let g = row[p + g_off] as i32;
-                    let b = row[p + b_off] as i32;
-                    let y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
-                    y_row[dx] = y.clamp(0, 255) as u8;
-                }
-            } else {
-                for dx in 0..dst_w {
-                    let sx = dx * src_w / dst_w;
-                    let p = sx * 4;
-                    let r = row[p + r_off] as i32;
-                    let g = row[p + g_off] as i32;
-                    let b = row[p + b_off] as i32;
-                    let y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
-                    y_row[dx] = y.clamp(0, 255) as u8;
-                }
+            for (dx, &p) in self.x_lut.iter().enumerate() {
+                let r = row[p + r_off] as i32;
+                let g = row[p + g_off] as i32;
+                let b = row[p + b_off] as i32;
+                y_row[dx] = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(0, 255) as u8;
             }
 
             if (dy & 1) == 0 {
-                let sy2 = if same_size {
-                    (dy + 1).min(src_h - 1)
-                } else {
-                    ((dy + 1) * src_h / dst_h).min(src_h - 1)
-                };
-                let row2 = &src[sy2 * src_stride..];
-                let uv_row = dy / 2;
+                let row2 = &src[self.y_lut[(dy + 1).min(dst_h - 1)]..];
+                let uv_row = dy >> 1;
                 let u_out = &mut u_plane[uv_row * half_w..(uv_row + 1) * half_w];
                 let v_out = &mut v_plane[uv_row * half_w..(uv_row + 1) * half_w];
 
                 for hx in 0..half_w {
-                    let dx0 = hx * 2;
-                    let dx1 = dx0 + 1;
-                    let (sx0, sx1) = if same_size {
-                        (dx0, dx1)
-                    } else {
-                        (dx0 * src_w / dst_w, dx1 * src_w / dst_w)
-                    };
-                    let p00 = sx0 * 4;
-                    let p01 = sx1 * 4;
+                    let p0 = self.x_lut[hx * 2];
+                    let p1 = self.x_lut[hx * 2 + 1];
 
-                    let r = (row[p00 + r_off] as i32
-                        + row[p01 + r_off] as i32
-                        + row2[p00 + r_off] as i32
-                        + row2[p01 + r_off] as i32)
+                    let r = (row[p0 + r_off] as i32
+                        + row[p1 + r_off] as i32
+                        + row2[p0 + r_off] as i32
+                        + row2[p1 + r_off] as i32)
                         >> 2;
-                    let g = (row[p00 + g_off] as i32
-                        + row[p01 + g_off] as i32
-                        + row2[p00 + g_off] as i32
-                        + row2[p01 + g_off] as i32)
+                    let g = (row[p0 + g_off] as i32
+                        + row[p1 + g_off] as i32
+                        + row2[p0 + g_off] as i32
+                        + row2[p1 + g_off] as i32)
                         >> 2;
-                    let b = (row[p00 + b_off] as i32
-                        + row[p01 + b_off] as i32
-                        + row2[p00 + b_off] as i32
-                        + row2[p01 + b_off] as i32)
+                    let b = (row[p0 + b_off] as i32
+                        + row[p1 + b_off] as i32
+                        + row2[p0 + b_off] as i32
+                        + row2[p1 + b_off] as i32)
                         >> 2;
 
-                    let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-                    let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-                    u_out[hx] = u.clamp(0, 255) as u8;
-                    v_out[hx] = v.clamp(0, 255) as u8;
+                    u_out[hx] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+                    v_out[hx] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
                 }
             }
         }
 
-        (y_plane, u_plane, v_plane, dst_w, dst_h)
+        self.planes()
+    }
+
+    pub fn planes(&self) -> (&[u8], &[u8], &[u8], usize, usize) {
+        if self.using_simd {
+            let yuv = self.simd_yuv.as_ref().unwrap();
+            (yuv.y(), yuv.u(), yuv.v(), self.width, self.height)
+        } else {
+            let y_len = self.width * self.height;
+            let uv_len = y_len / 4;
+            let y = &self.scaled_buf[..y_len];
+            let u = &self.scaled_buf[y_len..y_len + uv_len];
+            let v = &self.scaled_buf[y_len + uv_len..];
+            (y, u, v, self.width, self.height)
+        }
     }
 }
 
@@ -177,5 +206,17 @@ mod tests {
         assert_eq!(u.len(), 32 * 18);
         assert_eq!(v.len(), 32 * 18);
     }
-}
 
+    #[test]
+    fn converts_unscaled_via_simd_path() {
+        let w = 128;
+        let h = 72;
+        let rgba = vec![150u8; w * h * 4];
+        let mut conv = BgraToI420Converter::new();
+        let (y, u, v, dw, dh) = conv.convert(&rgba, w, h, w * 4, PixelFormat::Rgba8, 1920, 1080);
+        assert_eq!((dw, dh), (128, 72));
+        assert_eq!(y.len(), 128 * 72);
+        assert_eq!(u.len(), 64 * 36);
+        assert_eq!(v.len(), 64 * 36);
+    }
+}

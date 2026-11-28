@@ -63,3 +63,4 @@ jobs:
           name: ${{ matrix.artifact_name }}
           path: ${{ matrix.bin_path }}
           retention-days: 14
+

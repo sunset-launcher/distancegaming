@@ -1,6 +1,6 @@
 [package]
 name = "distancegaming"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "Ultra-low-latency AnyDesk-style remote PC control and game streaming over UDP with white IP"
 
@@ -11,6 +11,7 @@ eframe = { version = "0.29", default-features = false, features = ["default_font
 egui = "0.29"
 openh264 = "0.9"
 parking_lot = "0.12"
+raw-window-handle = "0.6"
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -20,7 +21,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
-wayland-client = "0.31"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = { version = "0.31", features = ["system"] }
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 x11rb = { version = "0.13", features = ["shm", "xtest"] }
 

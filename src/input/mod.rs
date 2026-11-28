@@ -1,3 +1,4 @@
+pub mod grab;
 pub mod keymap;
 #[cfg(target_os = "linux")]
 pub mod linux;

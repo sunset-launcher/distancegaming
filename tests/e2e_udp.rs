@@ -111,7 +111,7 @@ fn e2e_udp_video_audio_input_and_auth() {
         .latest_frame_if_newer(0)
         .expect("decoded frame snapshot present");
     assert_eq!((frame.width, frame.height), (640, 360));
-    assert_eq!(frame.rgba.len(), 640 * 360 * 4);
+    assert_eq!(frame.image.pixels.len(), 640 * 360);
 
     let got_events = injected_events.lock().clone();
     assert!(got_events.contains(&InputEvent::MouseAbsMove { x: 12345, y: 23456 }));

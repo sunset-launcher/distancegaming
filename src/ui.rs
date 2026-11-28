@@ -4,11 +4,12 @@ use crate::config::{
     HostConfig, QualityPreset, RecentHost, StreamSettings, DEFAULT_PORT,
 };
 use crate::host::HostEngine;
+use crate::input::grab::KeyboardGrab;
 use crate::input::keymap::KeyCode;
 use crate::protocol::{InputEvent, MouseButton};
 use crate::stun::{discover_local_ipv4, discover_public_ipv4};
 use eframe::egui::{
-    self, Color32, ColorImage, CursorGrab, Event, Key, Modifiers, PointerButton, Pos2, Rect,
+    self, Color32, CursorGrab, Event, ImageData, Key, Modifiers, PointerButton, Pos2, Rect,
     RichText, Rounding, Stroke, TextureHandle, TextureOptions, Vec2, ViewportCommand,
 };
 use parking_lot::Mutex;
@@ -61,6 +62,7 @@ pub struct DistanceGamingApp {
     game_mode: bool,
     show_hud: bool,
     fullscreen: bool,
+    kb_grab: KeyboardGrab,
     last_modifiers: Modifiers,
     last_abs_sent: Option<(u16, u16)>,
 }
@@ -112,6 +114,7 @@ impl DistanceGamingApp {
             game_mode: false,
             show_hud: true,
             fullscreen: false,
+            kb_grab: KeyboardGrab::new(),
             last_modifiers: Modifiers::NONE,
             last_abs_sent: None,
         };
@@ -227,6 +230,44 @@ impl DistanceGamingApp {
         }
     }
 
+    fn set_fullscreen(&mut self, ctx: &egui::Context, frame: &eframe::Frame, enable: bool) {
+        if self.fullscreen == enable {
+            return;
+        }
+        self.fullscreen = enable;
+        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(enable));
+        if enable {
+            self.kb_grab.acquire(frame);
+        } else {
+            self.kb_grab.release();
+            self.release_remote_modifiers();
+        }
+    }
+
+    fn release_remote_modifiers(&mut self) {
+        if let Some(ref client) = self.client_engine {
+            client.send_input_batch(&[
+                InputEvent::Key {
+                    key: KeyCode::LCtrl,
+                    pressed: false,
+                },
+                InputEvent::Key {
+                    key: KeyCode::LShift,
+                    pressed: false,
+                },
+                InputEvent::Key {
+                    key: KeyCode::LAlt,
+                    pressed: false,
+                },
+                InputEvent::Key {
+                    key: KeyCode::LMeta,
+                    pressed: false,
+                },
+            ]);
+        }
+        self.last_modifiers = Modifiers::NONE;
+    }
+
     fn disconnect_viewer(&mut self, ctx: &egui::Context) {
         if self.game_mode {
             self.set_game_mode(ctx, false);
@@ -235,6 +276,8 @@ impl DistanceGamingApp {
             self.fullscreen = false;
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
         }
+        self.kb_grab.release();
+        self.release_remote_modifiers();
         if let Some(c) = self.client_engine.take() {
             c.disconnect();
         }
@@ -628,7 +671,7 @@ impl DistanceGamingApp {
         });
     }
 
-    fn render_viewer(&mut self, ctx: &egui::Context) {
+    fn render_viewer(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         let Some(ref client) = self.client_engine else {
             return;
         };
@@ -640,42 +683,45 @@ impl DistanceGamingApp {
             return;
         }
 
-        if let Some(frame) = client.latest_frame_if_newer(self.last_frame_gen) {
-            self.last_frame_gen = frame.generation;
-            let image = ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba);
+        if let Some(decoded) = client.latest_frame_if_newer(self.last_frame_gen) {
+            self.last_frame_gen = decoded.generation;
+            let img_data = ImageData::Color(Arc::clone(&decoded.image));
             match self.frame_tex {
-                Some(ref mut tex) => tex.set(image, TextureOptions::LINEAR),
+                Some(ref mut tex) => tex.set(img_data, TextureOptions::LINEAR),
                 None => {
                     self.frame_tex = Some(ctx.load_texture(
                         "remote_frame",
-                        image,
+                        img_data,
                         TextureOptions::LINEAR,
                     ));
                 }
             }
         }
 
-        // Check viewer hotkeys before forwarding input
-        let mut toggle_game_mode = false;
-        let mut toggle_hud = false;
-        let mut toggle_fullscreen = false;
-        let mut want_disconnect = false;
+        // Check viewer hotkeys (from egui and/or Win32 LL keyboard grab)
+        let actions = self.kb_grab.poll_actions();
+        let mut toggle_game_mode = actions.toggle_game_mode;
+        let mut toggle_hud = actions.toggle_hud;
+        let mut toggle_fullscreen = actions.exit_fullscreen;
+        let mut want_disconnect = actions.disconnect;
 
-        ctx.input(|i| {
-            let ca = i.modifiers.ctrl && i.modifiers.alt;
-            if ca && i.key_pressed(Key::G) {
-                toggle_game_mode = true;
-            }
-            if ca && i.key_pressed(Key::O) {
-                toggle_hud = true;
-            }
-            if ca && i.key_pressed(Key::Q) {
-                want_disconnect = true;
-            }
-            if i.key_pressed(Key::F11) || (ca && i.key_pressed(Key::F)) {
-                toggle_fullscreen = true;
-            }
-        });
+        if !self.kb_grab.handles_keys_directly() {
+            ctx.input(|i| {
+                let ca = i.modifiers.ctrl && i.modifiers.alt;
+                if ca && i.key_pressed(Key::G) {
+                    toggle_game_mode = true;
+                }
+                if ca && i.key_pressed(Key::O) {
+                    toggle_hud = true;
+                }
+                if ca && i.key_pressed(Key::Q) {
+                    want_disconnect = true;
+                }
+                if i.key_pressed(Key::F11) || (ca && i.key_pressed(Key::F)) {
+                    toggle_fullscreen = true;
+                }
+            });
+        }
 
         if want_disconnect {
             self.disconnect_viewer(ctx);
@@ -689,8 +735,8 @@ impl DistanceGamingApp {
             self.show_hud = !self.show_hud;
         }
         if toggle_fullscreen {
-            self.fullscreen = !self.fullscreen;
-            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.fullscreen));
+            let fs = !self.fullscreen;
+            self.set_fullscreen(ctx, frame, fs);
         }
 
         let mut video_rect = Rect::NOTHING;
@@ -726,37 +772,42 @@ impl DistanceGamingApp {
 
                 // Optional floating HUD overlay
                 if self.show_hud {
-                    self.render_hud(ui, ctx, &stats);
+                    self.render_hud(ui, ctx, frame, &stats);
                 }
             });
     }
 
     fn forward_input_events(&mut self, ctx: &egui::Context, video_rect: Rect) {
+        let hook_events = self.kb_grab.drain_hook_events();
+        let direct_keys = self.kb_grab.handles_keys_directly();
+
         let Some(ref client) = self.client_engine else {
             return;
         };
-        let mut batch: Vec<InputEvent> = Vec::new();
+        let mut batch: Vec<InputEvent> = hook_events;
         let game_mode = self.game_mode;
         let pointer_wants_hud = ctx.is_pointer_over_area() && self.show_hud && !game_mode;
 
         let (events, cur_mods) = ctx.input(|i| (i.events.clone(), i.modifiers));
 
-        // Emit modifier key transitions
-        let mod_pairs = [
-            (self.last_modifiers.ctrl, cur_mods.ctrl, KeyCode::LCtrl),
-            (self.last_modifiers.shift, cur_mods.shift, KeyCode::LShift),
-            (self.last_modifiers.alt, cur_mods.alt, KeyCode::LAlt),
-            (self.last_modifiers.mac_cmd, cur_mods.mac_cmd, KeyCode::LMeta),
-        ];
-        for (was, now, kc) in mod_pairs {
-            if was != now {
-                batch.push(InputEvent::Key {
-                    key: kc,
-                    pressed: now,
-                });
+        if !direct_keys {
+            // Emit modifier key transitions
+            let mod_pairs = [
+                (self.last_modifiers.ctrl, cur_mods.ctrl, KeyCode::LCtrl),
+                (self.last_modifiers.shift, cur_mods.shift, KeyCode::LShift),
+                (self.last_modifiers.alt, cur_mods.alt, KeyCode::LAlt),
+                (self.last_modifiers.mac_cmd, cur_mods.mac_cmd, KeyCode::LMeta),
+            ];
+            for (was, now, kc) in mod_pairs {
+                if was != now {
+                    batch.push(InputEvent::Key {
+                        key: kc,
+                        pressed: now,
+                    });
+                }
             }
+            self.last_modifiers = cur_mods;
         }
-        self.last_modifiers = cur_mods;
 
         for ev in events {
             match ev {
@@ -819,7 +870,7 @@ impl DistanceGamingApp {
                     pressed,
                     repeat,
                     modifiers,
-                } => {
+                } if !direct_keys => {
                     // Do not forward local shortcut combos
                     if modifiers.ctrl && modifiers.alt && matches!(key, Key::G | Key::O | Key::Q | Key::F) {
                         continue;
@@ -848,6 +899,7 @@ impl DistanceGamingApp {
         &mut self,
         ui: &mut egui::Ui,
         ctx: &egui::Context,
+        frame: &eframe::Frame,
         stats: &crate::client::ClientStatsSnapshot,
     ) {
         let mut disconnect_clicked = false;
@@ -896,6 +948,14 @@ impl DistanceGamingApp {
                             if ui.small_button(gm_lbl).clicked() {
                                 toggle_gm_clicked = true;
                             }
+                            if self.kb_grab.is_active() {
+                                ui.label(
+                                    RichText::new("🔒 Клавиатура захвачена (F11 — выход)")
+                                        .color(Color32::from_rgb(74, 222, 128))
+                                        .small(),
+                                );
+                                ui.separator();
+                            }
                             if ui.small_button("F11").clicked() {
                                 toggle_fs_clicked = true;
                             }
@@ -921,18 +981,22 @@ impl DistanceGamingApp {
             let gm = !self.game_mode;
             self.set_game_mode(ctx, gm);
         } else if toggle_fs_clicked {
-            self.fullscreen = !self.fullscreen;
-            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.fullscreen));
+            let fs = !self.fullscreen;
+            self.set_fullscreen(ctx, frame, fs);
         }
     }
 }
 
 impl eframe::App for DistanceGamingApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if self.client_engine.is_some() {
-            self.render_viewer(ctx);
-            // Refresh HUD stats smoothly
-            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            self.render_viewer(ctx, frame);
+            let interval_ms = if self.kb_grab.handles_keys_directly() {
+                16
+            } else {
+                250
+            };
+            ctx.request_repaint_after(std::time::Duration::from_millis(interval_ms));
         } else {
             self.render_launcher(ctx);
             if self.host_engine.is_some() || self.stun.lock().loading {

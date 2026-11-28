@@ -76,3 +76,4 @@ jobs:
         with:
           files: ${{ matrix.archive_name }}
           generate_release_notes: true
+
