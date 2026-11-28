@@ -295,6 +295,7 @@ impl ScreenCapturer for WaylandCapturer {
         let output = &self.state.outputs[self.monitor_index % self.state.outputs.len()];
         let mgr = self.state.screencopy_mgr.as_ref().unwrap();
         let frame = mgr.capture_output(1, output, &qh, ());
+        let _ = self._conn.flush();
 
         let mut copied = false;
         while !self.state.frame_ready && !self.state.frame_failed {
@@ -310,6 +311,7 @@ impl ScreenCapturer for WaylandCapturer {
                 self.ensure_shm_buffer(fmt, w, h, stride)?;
                 let buf = self.shm_buf.as_ref().unwrap();
                 frame.copy(&buf.buffer);
+                let _ = self._conn.flush();
                 copied = true;
             }
         }

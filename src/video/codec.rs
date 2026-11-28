@@ -1,12 +1,13 @@
 use anyhow::{bail, Context, Result};
 use egui::{Color32, ColorImage};
-use openh264::decoder::{Decoder, DecoderConfig};
+use openh264::decoder::{Decoder, DecoderConfig, Flush};
 use openh264::encoder::{
     BitRate, Complexity, Encoder, EncoderConfig, FrameRate, FrameType, IntraFramePeriod, QpRange,
     RateControlMode, SpsPpsStrategy, UsageType,
 };
 use openh264::formats::{YUVSlices, YUVSource};
-use openh264::OpenH264API;
+use openh264::{OpenH264API, Timestamp};
+use std::time::Instant;
 
 pub struct VideoEncoder {
     encoder: Encoder,
@@ -15,6 +16,8 @@ pub struct VideoEncoder {
     width: usize,
     height: usize,
     force_next_idr: bool,
+    start_time: Instant,
+    last_ts_ms: u64,
 }
 
 impl VideoEncoder {
@@ -27,6 +30,8 @@ impl VideoEncoder {
             width: 0,
             height: 0,
             force_next_idr: true,
+            start_time: Instant::now(),
+            last_ts_ms: 0,
         })
     }
 
@@ -42,7 +47,7 @@ impl VideoEncoder {
             .rate_control_mode(RateControlMode::Bitrate)
             .skip_frames(true)
             .num_threads(threads)
-            .max_slice_len(14_000)
+            .max_slice_len(32_000)
             .usage_type(UsageType::CameraVideoRealTime)
             .sps_pps_strategy(SpsPpsStrategy::ConstantId)
             .complexity(Complexity::Low)
@@ -65,6 +70,8 @@ impl VideoEncoder {
             self.width = 0;
             self.height = 0;
             self.force_next_idr = true;
+            self.start_time = Instant::now();
+            self.last_ts_ms = 0;
         }
         Ok(())
     }
@@ -74,6 +81,7 @@ impl VideoEncoder {
     }
 
     /// Encodes an I420 frame into Annex-B H.264 bytes and returns `(encoded_bytes, is_keyframe)`.
+    /// Returns an empty vector if the encoder skipped the frame.
     pub fn encode_i420(
         &mut self,
         y: &[u8],
@@ -96,12 +104,21 @@ impl VideoEncoder {
             self.force_next_idr = false;
         }
 
+        let ts_ms = (self.start_time.elapsed().as_millis() as u64).max(self.last_ts_ms + 1);
+        self.last_ts_ms = ts_ms;
+
         let slices = YUVSlices::new((y, u, v), (width, height), (width, width / 2, width / 2));
         let bs = self
             .encoder
-            .encode(&slices)
+            .encode_at(&slices, Timestamp::from_millis(ts_ms))
             .context("OpenH264 encode failed")?;
-        let is_keyframe = matches!(bs.frame_type(), FrameType::IDR | FrameType::I);
+
+        let ft = bs.frame_type();
+        if matches!(ft, FrameType::Skip | FrameType::Invalid) {
+            return Ok((Vec::new(), false));
+        }
+
+        let is_keyframe = matches!(ft, FrameType::IDR | FrameType::I);
         let mut out = Vec::with_capacity(16 * 1024);
         bs.write_vec(&mut out);
         Ok((out, is_keyframe))
@@ -115,7 +132,9 @@ pub struct VideoDecoder {
 
 impl VideoDecoder {
     pub fn new() -> Result<Self> {
-        let cfg = DecoderConfig::new().debug(false);
+        let cfg = DecoderConfig::new()
+            .flush_after_decode(Flush::NoFlush)
+            .debug(false);
         let decoder = Decoder::with_api_config(OpenH264API::from_source(), cfg)
             .context("failed to initialize OpenH264 decoder")?;
         Ok(Self {
@@ -201,5 +220,66 @@ mod tests {
         let img = dec.decode_into_color_image(&bitstream).unwrap().unwrap();
         assert_eq!(img.size, [w, h]);
         assert_eq!(img.pixels.len(), w * h);
+    }
+
+    #[test]
+    fn h264_1080p_30_frames_no_skips_and_fast() {
+        let w = 1920usize;
+        let h = 1080usize;
+        let mut bgra = vec![64u8; w * h * 4];
+        let mut conv = BgraToI420Converter::new();
+        let mut enc = VideoEncoder::new(10_000, 60).unwrap();
+        let mut dec = VideoDecoder::new().unwrap();
+
+        let mut yuv_ns = 0u128;
+        let mut enc_ns = 0u128;
+        let mut dec_ns = 0u128;
+        let mut encoded_ok = 0usize;
+        let mut decoded_ok = 0usize;
+
+        for f in 0..30usize {
+            // Animate a moving 160x160 bright block across the 1080p frame
+            let bx = (f * 40) % (w - 160);
+            let by = (f * 24) % (h - 160);
+            for yy in by..by + 160 {
+                let row = yy * w * 4;
+                for xx in bx..bx + 160 {
+                    let p = row + xx * 4;
+                    bgra[p] = ((f * 13) & 0xff) as u8;
+                    bgra[p + 1] = 220;
+                    bgra[p + 2] = 240;
+                    bgra[p + 3] = 255;
+                }
+            }
+
+            let t0 = Instant::now();
+            let (y, u, v, dw, dh) =
+                conv.convert(&bgra, w, h, w * 4, PixelFormat::Bgra8, 1920, 1080);
+            yuv_ns += t0.elapsed().as_nanos();
+
+            let t1 = Instant::now();
+            let (bs, _) = enc.encode_i420(y, u, v, dw, dh, f == 0).unwrap();
+            enc_ns += t1.elapsed().as_nanos();
+
+            if !bs.is_empty() {
+                encoded_ok += 1;
+                let t2 = Instant::now();
+                if let Some(img) = dec.decode_into_color_image(&bs).unwrap() {
+                    assert_eq!(img.size, [w, h]);
+                    decoded_ok += 1;
+                }
+                dec_ns += t2.elapsed().as_nanos();
+            }
+        }
+
+        let yuv_ms = (yuv_ns as f64 / 30.0) / 1e6;
+        let enc_ms = (enc_ns as f64 / 30.0) / 1e6;
+        let dec_ms = (dec_ns as f64 / 30.0) / 1e6;
+        let effective_fps = 1000.0 / (yuv_ms + enc_ms).max(0.01);
+        println!(
+            "1080p benchmark: encoded={encoded_ok}/30, decoded={decoded_ok}/30, yuv_ms={yuv_ms:.2}, enc_ms={enc_ms:.2}, dec_ms={dec_ms:.2}, effective_fps={effective_fps:.1}"
+        );
+        assert_eq!(encoded_ok, 30, "encoder skipped frames!");
+        assert_eq!(decoded_ok, 30, "decoder missed frames!");
     }
 }

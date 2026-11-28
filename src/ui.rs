@@ -68,7 +68,7 @@ pub struct DistanceGamingApp {
 }
 
 impl DistanceGamingApp {
-    pub fn new(_cc: &eframe::CreationContext<'_>, auto_connect: Option<ClientConfig>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, auto_connect: Option<ClientConfig>) -> Self {
         let persist = load_persisted_state();
         let default_addr = persist
             .recent_hosts
@@ -124,7 +124,7 @@ impl DistanceGamingApp {
             app.connect_password = cfg.password.clone();
             app.connect_settings = cfg.settings;
             app.connect_audio = cfg.audio_playback;
-            app.try_connect(None);
+            app.try_connect(Some(cc.egui_ctx.clone()));
         }
 
         app
@@ -991,12 +991,7 @@ impl eframe::App for DistanceGamingApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if self.client_engine.is_some() {
             self.render_viewer(ctx, frame);
-            let interval_ms = if self.kb_grab.handles_keys_directly() {
-                16
-            } else {
-                250
-            };
-            ctx.request_repaint_after(std::time::Duration::from_millis(interval_ms));
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
         } else {
             self.render_launcher(ctx);
             if self.host_engine.is_some() || self.stun.lock().loading {

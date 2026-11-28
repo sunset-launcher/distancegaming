@@ -605,6 +605,7 @@ fn client_decode_loop(shared: Arc<ClientShared>) {
     let mut gen = 0u64;
     let mut fps_start = Instant::now();
     let mut fps_count = 0u32;
+    let mut last_diag = Instant::now();
 
     loop {
         let frame_bytes = {
@@ -641,10 +642,21 @@ fn client_decode_loop(shared: Arc<ClientShared>) {
                 fps_count += 1;
                 let el = fps_start.elapsed();
                 if el >= Duration::from_secs(1) {
-                    shared.fps_x10.store(
-                        ((fps_count as f32 / el.as_secs_f32()) * 10.0) as u32,
-                        Ordering::Relaxed,
-                    );
+                    let dec_fps = fps_count as f32 / el.as_secs_f32();
+                    shared
+                        .fps_x10
+                        .store((dec_fps * 10.0) as u32, Ordering::Relaxed);
+                    if last_diag.elapsed() >= Duration::from_secs(5) {
+                        tracing::info!(
+                            "Client stream: dec={:.1} fps, rtt={:.1} ms, {} kbps, fec_rec={}, dropped={}",
+                            dec_fps,
+                            shared.rtt_us.load(Ordering::Relaxed) as f32 / 1000.0,
+                            shared.kbps.load(Ordering::Relaxed),
+                            shared.fec_rec.load(Ordering::Relaxed),
+                            shared.dropped_frames.load(Ordering::Relaxed)
+                        );
+                        last_diag = Instant::now();
+                    }
                     fps_start = Instant::now();
                     fps_count = 0;
                 }

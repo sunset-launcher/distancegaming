@@ -123,9 +123,11 @@ pub fn verify_auth_tag(
     hmac::verify(&key, &msg, tag).is_ok()
 }
 
+const REPLAY_WORDS: usize = 8; // 8 * 64 = 512 packets sliding window
+
 struct ReplayWindow {
     max_seq: u64,
-    bitmap: u64,
+    bitmap: [u64; REPLAY_WORDS],
     initialized: bool,
 }
 
@@ -133,8 +135,32 @@ impl ReplayWindow {
     fn new() -> Self {
         Self {
             max_seq: 0,
-            bitmap: 0,
+            bitmap: [0; REPLAY_WORDS],
             initialized: false,
+        }
+    }
+
+    fn shift_left(&mut self, shift: usize) {
+        if shift >= REPLAY_WORDS * 64 {
+            self.bitmap = [0; REPLAY_WORDS];
+            return;
+        }
+        let word_shift = shift / 64;
+        let bit_shift = shift % 64;
+        if word_shift > 0 {
+            for i in (word_shift..REPLAY_WORDS).rev() {
+                self.bitmap[i] = self.bitmap[i - word_shift];
+            }
+            for i in 0..word_shift {
+                self.bitmap[i] = 0;
+            }
+        }
+        if bit_shift > 0 {
+            for i in (1..REPLAY_WORDS).rev() {
+                self.bitmap[i] =
+                    (self.bitmap[i] << bit_shift) | (self.bitmap[i - 1] >> (64 - bit_shift));
+            }
+            self.bitmap[0] <<= bit_shift;
         }
     }
 
@@ -142,28 +168,27 @@ impl ReplayWindow {
         if !self.initialized {
             self.initialized = true;
             self.max_seq = seq;
-            self.bitmap = 1;
+            self.bitmap[0] = 1;
             return true;
         }
         if seq > self.max_seq {
-            let shift = seq - self.max_seq;
-            if shift >= 64 {
-                self.bitmap = 1;
-            } else {
-                self.bitmap = (self.bitmap << shift) | 1;
-            }
+            let shift = (seq - self.max_seq) as usize;
+            self.shift_left(shift);
+            self.bitmap[0] |= 1;
             self.max_seq = seq;
             true
         } else {
-            let diff = self.max_seq - seq;
-            if diff >= 64 {
+            let diff = (self.max_seq - seq) as usize;
+            if diff >= REPLAY_WORDS * 64 {
                 return false;
             }
-            let mask = 1u64 << diff;
-            if (self.bitmap & mask) != 0 {
+            let word = diff / 64;
+            let bit = diff % 64;
+            let mask = 1u64 << bit;
+            if (self.bitmap[word] & mask) != 0 {
                 return false;
             }
-            self.bitmap |= mask;
+            self.bitmap[word] |= mask;
             true
         }
     }
@@ -286,6 +311,15 @@ mod tests {
         // Wrong AAD must fail
         let seq2 = client.encrypt_into(b"hdr2", b"payload", &mut ct).unwrap();
         assert!(host.decrypt_vec(seq2, b"bad", &ct).is_err());
+
+        // Large out-of-order window (200 packets behind) must still succeed
+        let mut win = ReplayWindow::new();
+        assert!(win.check_and_update(1));
+        assert!(win.check_and_update(300));
+        assert!(win.check_and_update(100)); // 200 behind
+        assert!(!win.check_and_update(100)); // duplicate
+        assert!(win.check_and_update(900));
+        assert!(!win.check_and_update(300)); // >512 behind
     }
 }
 

@@ -597,7 +597,10 @@ fn host_encode_loop(
     let mut frame_id = 1u32;
     let mut stat_win_start = Instant::now();
     let mut stat_frames = 0u32;
+    let mut stat_skipped = 0u32;
     let mut stat_bytes = 0u64;
+    let mut stat_enc_us = 0u64;
+    let mut last_diag = Instant::now();
 
     while !shared.stop.load(Ordering::Relaxed) {
         let (meta, settings, peer_addr, session_id, cipher) = {
@@ -625,6 +628,7 @@ fn host_encode_loop(
 
         let _ = encoder.update_params(settings.bitrate_kbps, settings.fps);
 
+        let t_enc = Instant::now();
         let (y, u, v, w, h) = conv.convert(
             &local_buf,
             meta.width,
@@ -639,17 +643,18 @@ fn host_encode_loop(
         let Ok((encoded, is_keyframe)) = encoder.encode_i420(y, u, v, w, h, force_idr) else {
             continue;
         };
+        stat_enc_us += t_enc.elapsed().as_micros() as u64;
         if encoded.is_empty() {
+            stat_skipped += 1;
             continue;
         }
 
         let chunks = encode_frame_fec(frame_id, &encoded, is_keyframe, settings.fec_group_size);
         frame_id = frame_id.wrapping_add(1);
 
-        let total_chunks = chunks.len();
         let mut sent_bytes = 0u64;
         let mut sent_pkts = 0u64;
-        for (idx, chunk) in chunks.into_iter().enumerate() {
+        for chunk in chunks {
             if seal_session_message(&cipher, session_id, &chunk, &mut plain, &mut ct, &mut pkt)
                 .is_ok()
             {
@@ -657,10 +662,6 @@ fn host_encode_loop(
                     sent_bytes += pkt.len() as u64;
                     sent_pkts += 1;
                 }
-            }
-            // Micro-pace large bursts (e.g. IDR keyframes) to prevent router UDP tail-drop
-            if total_chunks > 16 && (idx & 7) == 7 {
-                thread::sleep(Duration::from_micros(90));
             }
         }
 
@@ -678,9 +679,34 @@ fn host_encode_loop(
             shared
                 .kbps
                 .store(((stat_bytes as f32 * 8.0 / 1000.0) / secs) as u32, Ordering::Relaxed);
+            if last_diag.elapsed() >= Duration::from_secs(5) {
+                let avg_ms = if stat_frames > 0 {
+                    stat_enc_us as f32 / (stat_frames as f32 * 1000.0)
+                } else {
+                    0.0
+                };
+                let avg_kb = if stat_frames > 0 {
+                    (stat_bytes as f32 / stat_frames as f32) / 1024.0
+                } else {
+                    0.0
+                };
+                tracing::info!(
+                    "Host stream: {:.1} fps ({}x{}), avg_yuv+enc={:.2} ms, avg_frame={:.1} KB, skipped={}, {} kbps",
+                    stat_frames as f32 / secs,
+                    w,
+                    h,
+                    avg_ms,
+                    avg_kb,
+                    stat_skipped,
+                    ((stat_bytes as f32 * 8.0 / 1000.0) / secs) as u32
+                );
+                last_diag = Instant::now();
+            }
             stat_win_start = Instant::now();
             stat_frames = 0;
+            stat_skipped = 0;
             stat_bytes = 0;
+            stat_enc_us = 0;
         }
     }
 }
